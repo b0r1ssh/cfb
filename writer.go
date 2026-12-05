@@ -190,8 +190,17 @@ func (s *Storage) WriteTo(w io.Writer) (int64, error) {
 
 	small, large := splitBySize(entries[1:])
 	miniFat, miniSize := layoutMiniStream(small)
+	miniFatSectors := divRoundUp(len(miniFat)*4, sectorSize512)
+	dirSectors := divRoundUp(len(entries)*direntSize, sectorSize512)
 
-	alloc := &sectorAllocator{}
+	// The FAT is padded to whole sectors, so its final length is known
+	// before any sector is allocated.
+	dataSectors := divRoundUp(miniSize, sectorSize512) + miniFatSectors + dirSectors
+	for _, e := range large {
+		dataSectors += divRoundUp(int(e.size), sectorSize512)
+	}
+	fatLen, _ := fatSize(dataSectors)
+	alloc := &sectorAllocator{fat: make([]uint32, 0, fatLen*sectorSize512/4)}
 	sectors := 0
 	for _, e := range large {
 		n := divRoundUp(int(e.size), sectorSize512)
@@ -205,12 +214,10 @@ func (s *Storage) WriteTo(w io.Writer) (int64, error) {
 		root.size = uint64(miniSize)
 		sectors += divRoundUp(miniSize, sectorSize512)
 	}
-	miniFatSectors := divRoundUp(len(miniFat)*4, sectorSize512)
 	miniFatStart := uint32(sectorEndOfChain)
 	if miniFatSectors > 0 {
 		miniFatStart = alloc.chain(miniFatSectors)
 	}
-	dirSectors := divRoundUp(len(entries)*direntSize, sectorSize512)
 	dirStart := alloc.chain(dirSectors)
 
 	fatStart, fatSectors, difatStart, difatSectors := alloc.layoutFatAndDifat()
@@ -393,23 +400,30 @@ func (a *sectorAllocator) chain(n int) uint32 {
 	return start
 }
 
-func (a *sectorAllocator) layoutFatAndDifat() (fatStart uint32, fatSectors int, difatStart uint32, difatSectors int) {
+// fatSize returns how many FAT and DIFAT sectors a file needs when its
+// other sectors number dataSectors: the FAT also maps its own sectors and
+// the DIFAT's.
+func fatSize(dataSectors int) (fatSectors, difatSectors int) {
 	const u32PerSector = sectorSize512 / 4
 	const difatSlotsPerSector = u32PerSector - 1 // last slot chains to the next DIFAT sector
 
-	before := len(a.fat)
 	for {
 		difat := 0
 		if fatSectors > headerFatSlots {
 			difat = divRoundUp(fatSectors-headerFatSlots, difatSlotsPerSector)
 		}
-		need := divRoundUp(before+fatSectors+difat, u32PerSector)
+		need := divRoundUp(dataSectors+fatSectors+difat, u32PerSector)
 		if need <= fatSectors {
-			difatSectors = difat
-			break
+			return fatSectors, difat
 		}
 		fatSectors = need
 	}
+}
+
+func (a *sectorAllocator) layoutFatAndDifat() (fatStart uint32, fatSectors int, difatStart uint32, difatSectors int) {
+	const u32PerSector = sectorSize512 / 4
+
+	fatSectors, difatSectors = fatSize(len(a.fat))
 	fatStart = a.chain(fatSectors)
 	for k := 0; k < fatSectors; k++ {
 		a.fat[int(fatStart)+k] = sectorFAT

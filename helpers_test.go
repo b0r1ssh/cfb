@@ -37,3 +37,112 @@ func writeAndOpen(t *testing.T, root *Storage) *Reader {
 	}
 	return r
 }
+
+// fragment returns a copy of the version 3 file raw in which every chain
+// is in random order: the sectors of each stream in regular sectors, of the
+// mini stream, of the directory and of the mini FAT, and the mini sectors
+// of each small stream. The header, the FAT, the mini FAT and the
+// directory are rewritten to match. The writer gives each chain consecutive sectors, while files that
+// applications have modified in place are often laid out like this.
+func fragment(t testing.TB, raw []byte, seed int64) []byte {
+	t.Helper()
+
+	out := bytes.Clone(raw)
+	r, err := Open(bytes.NewReader(out), int64(len(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.sectorSize != sectorSize512 {
+		t.Fatal("fragment: only 512-byte sectors are supported")
+	}
+	sector := func(n uint32) []byte {
+		off := (int(n) + 1) * sectorSize512
+		return out[off : off+sectorSize512]
+	}
+	follow := func(table []uint32, start uint32) []uint32 {
+		var c []uint32
+		for s := start; s != sectorEndOfChain; s = table[s] {
+			c = append(c, s)
+		}
+		return c
+	}
+
+	// shuffle moves unit i of chain c, which table links, to unit
+	// c[perm[i]]: the chain keeps the same set of units. It returns the
+	// chain's new first unit.
+	rng := rand.New(rand.NewSource(seed))
+	shuffle := func(table, c []uint32, unit func(uint32) []byte) uint32 {
+		size := len(unit(c[0]))
+		perm := rng.Perm(len(c))
+		old := make([]byte, len(c)*size)
+		for i, s := range c {
+			copy(old[i*size:], unit(s))
+		}
+		for i := range c {
+			copy(unit(c[perm[i]]), old[i*size:(i+1)*size])
+			next := uint32(sectorEndOfChain)
+			if i+1 < len(c) {
+				next = c[perm[i+1]]
+			}
+			table[c[perm[i]]] = next
+		}
+		return c[perm[0]]
+	}
+
+	var entries [][]byte
+	for _, d := range follow(r.fat, byteOrder.Uint32(out[0x30:])) {
+		for off := 0; off < sectorSize512; off += direntSize {
+			entries = append(entries, sector(d)[off:off+direntSize])
+		}
+	}
+	small := func(e []byte) bool { return uint64(byteOrder.Uint32(e[0x78:])) < r.miniCutoff }
+
+	// Regular sectors first, so the mini stream is in its final place when
+	// its mini sectors move.
+	for _, e := range entries {
+		kind := EntryKind(e[0x42])
+		if kind != KindRoot && (kind != KindStream || small(e)) {
+			continue
+		}
+		if c := follow(r.fat, byteOrder.Uint32(e[0x74:])); len(c) > 1 {
+			byteOrder.PutUint32(e[0x74:], shuffle(r.fat, c, sector))
+		}
+	}
+	container := follow(r.fat, byteOrder.Uint32(entries[0][0x74:]))
+	mini := func(m uint32) []byte {
+		off := int(m) * miniSectSize
+		return sector(container[off/sectorSize512])[off%sectorSize512:][:miniSectSize]
+	}
+	for _, e := range entries {
+		if EntryKind(e[0x42]) != KindStream || !small(e) {
+			continue
+		}
+		if c := follow(r.miniFat, byteOrder.Uint32(e[0x74:])); len(c) > 1 {
+			byteOrder.PutUint32(e[0x74:], shuffle(r.miniFat, c, mini))
+		}
+	}
+
+	// The directory last, as entries points into its sectors.
+	for _, at := range []int{0x30, 0x3C} { // the directory, the mini FAT
+		if c := follow(r.fat, byteOrder.Uint32(out[at:])); len(c) > 1 {
+			byteOrder.PutUint32(out[at:], shuffle(r.fat, c, sector))
+		}
+	}
+
+	fatSectors, err := r.collectFatLocators(out, int(byteOrder.Uint32(out[0x2C:])),
+		byteOrder.Uint32(out[0x44:]), int(byteOrder.Uint32(out[0x48:])), len(out)/sectorSize512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := func(table, sectors []uint32) {
+		for i, s := range sectors {
+			sec := sector(s)
+			for j := range sectorSize512 / 4 {
+				byteOrder.PutUint32(sec[4*j:], table[i*sectorSize512/4+j])
+			}
+		}
+	}
+	store(r.fat, fatSectors)
+	store(r.miniFat, follow(r.fat, byteOrder.Uint32(out[0x3C:])))
+	return out
+}
