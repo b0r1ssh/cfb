@@ -72,6 +72,12 @@ _ = sub.AddStream("__substg1.0_3001001F", data)
 _, err := root.WriteTo(w)
 ```
 
+## Benchmarks
+
+[benchmarks/](benchmarks) compares reading and writing compound files; results
+and instructions for running it yourself in
+[benchmarks/README.md](benchmarks/README.md).
+
 ## Release workflow for contributors
 
 Merging a pull request into `main` automatically creates a Git tag and a

@@ -7,10 +7,12 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 type Reader struct {
@@ -23,12 +25,11 @@ type Reader struct {
 	fat     []uint32
 	miniFat []uint32
 
-	rootChain []uint32
-
-	// The mini stream, read whole the first time a small stream is read.
-	miniOnce sync.Once
-	miniData []byte
-	miniErr  error
+	// rootChain holds the sectors of the mini stream, which the root entry
+	// owns: streams smaller than miniCutoff keep their content there, in
+	// 64-byte mini sectors. It is read through window, a part at a time.
+	rootChain chain
+	window    miniWindow
 
 	Root *Entry
 }
@@ -104,6 +105,11 @@ func (e *Entry) walk(prefix string, fn func(path string, entry *Entry) error) er
 			}
 			return err
 		}
+		// Building the prefix of children costs an allocation, which
+		// streams and empty storages can skip.
+		if len(c.Children) == 0 {
+			continue
+		}
 		if err := c.walk(p+"/", fn); err != nil {
 			return err
 		}
@@ -132,12 +138,12 @@ func (e *Entry) Open() (*Stream, error) {
 		limit = int(sectors)
 	}
 
-	chain, err := e.owner.sectorChain(e.startSec, mini, limit)
+	c, err := e.owner.sectorChain(e.startSec, mini, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	return &Stream{r: e.owner, mini: mini, chain: chain, size: int64(e.Size)}, nil
+	return &Stream{r: e.owner, mini: mini, chain: c, size: int64(e.Size)}, nil
 }
 
 func (e *Entry) Bytes() ([]byte, error) {
@@ -152,7 +158,7 @@ func (e *Entry) Bytes() ([]byte, error) {
 	if s.mini {
 		unit = miniSectSize
 	}
-	size := min(s.size, int64(len(s.chain))*unit)
+	size := min(s.size, int64(s.chain.n)*unit)
 	buf := make([]byte, size)
 	n, err := io.ReadFull(s, buf)
 	if err != nil {
@@ -166,7 +172,7 @@ func (e *Entry) Bytes() ([]byte, error) {
 
 func Open(src io.ReaderAt, size int64) (*Reader, error) {
 	head := make([]byte, sectorSize512)
-	if _, err := src.ReadAt(head, 0); err != nil {
+	if err := readFull(src, head, 0); err != nil {
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return nil, fmt.Errorf("%w: short header", ErrNotCompoundFile)
 		}
@@ -200,6 +206,7 @@ func Open(src io.ReaderAt, size int64) (*Reader, error) {
 	dirStart := byteOrder.Uint32(head[0x30:])
 	r.miniCutoff = uint64(byteOrder.Uint32(head[0x38:]))
 	miniFatStart := byteOrder.Uint32(head[0x3C:])
+	miniFatCount := int64(byteOrder.Uint32(head[0x40:]))
 	difatStart := byteOrder.Uint32(head[0x44:])
 	difatCount := int(byteOrder.Uint32(head[0x48:]))
 
@@ -213,53 +220,59 @@ func Open(src io.ReaderAt, size int64) (*Reader, error) {
 		return nil, err
 	}
 
-	fatBytes := make([]byte, len(fatLocators)*r.sectorSize)
-	if err := r.readSectors(fatLocators, fatBytes); err != nil {
+	// The FAT, the directory and the mini FAT are read a few sectors at a
+	// time into buf, and decoded from there. Then buf becomes the window on
+	// the mini stream, which holds 16 bytes per byte of the mini FAT: the
+	// header's count of mini FAT sectors, if right, sizes buf for both.
+	miniStreamMax := int(min(16*miniFatCount*int64(r.sectorSize), tableBufSize, size))
+	buf := tableBuf(nil, max(len(fatLocators)*r.sectorSize, miniStreamMax))
+	r.fat = make([]uint32, len(fatLocators)*r.sectorSize/4)
+	if err := r.readTable(fatLocators, buf, func(off int, b []byte) {
+		decodeU32s(r.fat[off/4:], b)
+	}); err != nil {
 		return nil, err
 	}
 
-	r.fat = make([]uint32, len(fatBytes)/4)
-	for i := range r.fat {
-		r.fat[i] = byteOrder.Uint32(fatBytes[4*i:])
-	}
-
-	dirBytes, err := r.readMetadataChain(dirStart)
+	dirChain, err := r.metadataChain(dirStart)
 	if err != nil {
 		return nil, err
 	}
-
-	entries := parseDirentArray(dirBytes, r.version)
-	if len(entries) == 0 || entries[0].kind != KindRoot {
-		return nil, fmt.Errorf("%w: missing root entry", ErrCorrupt)
-	}
-
+	var miniFatChain []uint32
 	if miniFatStart != sectorEndOfChain && miniFatStart != sectorFree {
-		raw, err := r.readMetadataChain(miniFatStart)
-		if err != nil {
+		if miniFatChain, err = r.metadataChain(miniFatStart); err != nil {
 			return nil, err
 		}
-
-		r.miniFat = make([]uint32, len(raw)/4)
-		for i := range r.miniFat {
-			r.miniFat[i] = byteOrder.Uint32(raw[4*i:])
-		}
 	}
+	buf = tableBuf(buf, max(len(dirChain), len(miniFatChain))*r.sectorSize)
 
-	root, err := r.buildTree(entries)
+	entries, err := r.readDirectory(dirChain, buf)
 	if err != nil {
 		return nil, err
 	}
 
-	r.Root = root
+	if miniFatChain != nil {
+		r.miniFat = make([]uint32, len(miniFatChain)*r.sectorSize/4)
+		if err := r.readTable(miniFatChain, buf, func(off int, b []byte) {
+			decodeU32s(r.miniFat[off/4:], b)
+		}); err != nil {
+			return nil, err
+		}
+	}
 
+	root := &entries[0]
 	if root.Size > 0 && root.startSec != sectorEndOfChain {
-		chain, err := r.sectorChain(root.startSec, false, divRoundUp(int(root.Size), r.sectorSize))
+		c, err := r.sectorChain(root.startSec, false, divRoundUp(int(root.Size), r.sectorSize))
 		if err != nil {
 			return nil, err
 		}
 
-		r.rootChain = chain
+		r.rootChain = c
+		// buf is no longer needed: the window takes it, if large enough.
+		if want := min(miniWindowSize, c.n*r.sectorSize); len(buf) >= want {
+			r.window.buf = buf[:want]
+		}
 	}
+	r.Root = root
 	return r, nil
 }
 
@@ -289,140 +302,189 @@ func (r *Reader) collectFatLocators(head []byte, fatCount int, difatStart uint32
 	return out, nil
 }
 
-type dirent struct {
-	name               string
-	kind               EntryKind
+// decodeU32s decodes the little-endian 32-bit values in b into dst.
+func decodeU32s(dst []uint32, b []byte) {
+	for i := range len(b) / 4 {
+		dst[i] = byteOrder.Uint32(b[4*i:])
+	}
+}
+
+// links holds where a directory entry points in the red-black tree the
+// directory stores: its siblings and, for a storage, its children.
+type links struct {
 	left, right, child uint32
-	clsid              CLSID
-	stateBits          uint32
-	created, modified  uint64
-	start              uint32
-	size               uint64
 }
 
-func parseDirentArray(data []byte, version uint16) []dirent {
-	out := make([]dirent, len(data)/direntSize)
-	for i := range out {
-		out[i].parse(data[i*direntSize : (i+1)*direntSize])
-		if version == 3 {
-			out[i].size &= 0xFFFFFFFF // high 32 bits are undefined pre-v4
+// readDirectory reads the directory, in sectors dirChain, through buf, and
+// returns its entries as a tree under the first, the root. The entries are
+// parsed in place, in a block that they all share.
+func (r *Reader) readDirectory(dirChain []uint32, buf []byte) ([]Entry, error) {
+	entries := make([]Entry, len(dirChain)*r.sectorSize/direntSize)
+	tree := make([]links, len(entries))
+	if err := r.readTable(dirChain, buf, func(off int, b []byte) {
+		r.parseEntries(entries[off/direntSize:], tree[off/direntSize:], b)
+	}); err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 || entries[0].Kind != KindRoot {
+		return nil, fmt.Errorf("%w: missing root entry", ErrCorrupt)
+	}
+	if err := buildTree(entries, tree); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// parseEntries parses the directory entries in b into dst, and where they
+// point into tree. Their names share one string.
+func (r *Reader) parseEntries(dst []Entry, tree []links, b []byte) {
+	var units [32]uint16
+	size := 0
+	for i := range len(b) / direntSize {
+		size += utf8Bound(direntName(b[i*direntSize:], &units))
+	}
+	var names strings.Builder
+	names.Grow(size) // so that no name moves as the next are written
+
+	for i := range len(b) / direntSize {
+		d := b[i*direntSize : (i+1)*direntSize]
+		e := &dst[i]
+		start := names.Len()
+		writeUTF16(&names, direntName(d, &units))
+		e.Name = names.String()[start:]
+		e.Kind = EntryKind(d[0x42])
+		tree[i] = links{
+			left:  byteOrder.Uint32(d[0x44:]),
+			right: byteOrder.Uint32(d[0x48:]),
+			child: byteOrder.Uint32(d[0x4C:]),
 		}
-	}
-	return out
-}
-
-// decodeName decodes the UTF-16 name of an entry, directly when it is ASCII.
-func decodeName(units []uint16) string {
-	for _, u := range units {
-		if u >= 0x80 {
-			return string(utf16.Decode(units))
+		copy(e.CLSID[:], d[0x50:0x60])
+		e.StateBits = byteOrder.Uint32(d[0x60:])
+		e.Created = filetimeToTime(byteOrder.Uint64(d[0x64:]))
+		e.Modified = filetimeToTime(byteOrder.Uint64(d[0x6C:]))
+		e.startSec = byteOrder.Uint32(d[0x74:])
+		if e.Kind == KindStream || e.Kind == KindRoot {
+			e.Size = byteOrder.Uint64(d[0x78:])
+			if r.version == 3 {
+				e.Size &= 0xFFFFFFFF // high 32 bits are undefined pre-v4
+			}
 		}
+		e.owner = r
 	}
-
-	var s strings.Builder
-	s.Grow(len(units))
-	for _, u := range units {
-		s.WriteByte(byte(u))
-	}
-	return s.String()
 }
 
-func (d *dirent) parse(b []byte) {
-	nameLen := min(int(byteOrder.Uint16(b[0x40:])), 64)
-	var buf [32]uint16
-	units := buf[:0]
-	for i := 0; i+1 < nameLen; i += 2 {
-		u := byteOrder.Uint16(b[i:])
+// direntName returns the UTF-16 code units of the name of directory entry
+// d, in units.
+func direntName(d []byte, units *[32]uint16) []uint16 {
+	nameLen := min(int(byteOrder.Uint16(d[0x40:])), 64)
+	n := 0
+	for ; 2*n+1 < nameLen; n++ {
+		u := byteOrder.Uint16(d[2*n:])
 		if u == 0 {
 			break
 		}
-		units = append(units, u)
+		units[n] = u
 	}
-	d.name = decodeName(units)
-	d.kind = EntryKind(b[0x42])
-	d.left = byteOrder.Uint32(b[0x44:])
-	d.right = byteOrder.Uint32(b[0x48:])
-	d.child = byteOrder.Uint32(b[0x4C:])
-	copy(d.clsid[:], b[0x50:0x60])
-	d.stateBits = byteOrder.Uint32(b[0x60:])
-	d.created = byteOrder.Uint64(b[0x64:])
-	d.modified = byteOrder.Uint64(b[0x6C:])
-	d.start = byteOrder.Uint32(b[0x74:])
-	d.size = byteOrder.Uint64(b[0x78:])
+	return units[:n]
 }
 
-func (r *Reader) buildTree(flat []dirent) (*Entry, error) {
-	seen := make([]bool, len(flat))
-	var materialize func(id uint32) (*Entry, error)
-	materialize = func(id uint32) (*Entry, error) {
-		d := &flat[id]
-		e := &Entry{
-			Name: d.name, Kind: d.kind, CLSID: d.clsid, StateBits: d.stateBits,
-			Created: filetimeToTime(d.created), Modified: filetimeToTime(d.modified),
-			owner: r, startSec: d.start,
+// utf8Bound returns at least the length in UTF-8 of the name units hold.
+func utf8Bound(units []uint16) int {
+	n := 0
+	for _, u := range units {
+		switch {
+		case u < 0x80:
+			n++
+		case u < 0x800:
+			n += 2
+		default: // half of a pair takes 3 bytes, the pair 4
+			n += 3
 		}
-		if d.kind == KindStream {
-			e.Size = d.size
-		}
-		if d.kind == KindStorage || d.kind == KindRoot {
-			var inorder func(id uint32) error
-			inorder = func(id uint32) error {
-				if id == noChild {
-					return nil
-				}
-
-				if int(id) >= len(flat) || seen[id] {
-					return fmt.Errorf("%w: directory tree is broken or cyclic", ErrCorrupt)
-				}
-
-				seen[id] = true
-				if err := inorder(flat[id].left); err != nil {
-					return err
-				}
-
-				child, err := materialize(id)
-				if err != nil {
-					return err
-				}
-
-				e.Children = append(e.Children, child)
-				return inorder(flat[id].right)
-			}
-
-			if err := inorder(d.child); err != nil {
-				return nil, err
-			}
-		}
-		return e, nil
 	}
+	return n
+}
+
+// writeUTF16 writes the name units hold to names in UTF-8, decoding them as
+// utf16.Decode does: a surrogate not in a pair becomes U+FFFD.
+func writeUTF16(names *strings.Builder, units []uint16) {
+	for i := 0; i < len(units); i++ {
+		u := rune(units[i])
+		switch {
+		case u < 0x80:
+			names.WriteByte(byte(u))
+			continue
+		case utf16.IsSurrogate(u):
+			pair := utf8.RuneError
+			if i+1 < len(units) {
+				pair = utf16.DecodeRune(u, rune(units[i+1]))
+			}
+			if u = pair; u != utf8.RuneError {
+				i++
+			}
+		}
+		names.WriteRune(u)
+	}
+}
+
+// buildTree links the entries into a tree under the first, the root, from
+// where tree says they point. The children of every storage, in order,
+// share one block.
+func buildTree(entries []Entry, tree []links) error {
+	seen := make([]bool, len(entries))
 	seen[0] = true
-	root, err := materialize(0)
-	if err != nil {
-		return nil, err
+	// Each entry is the child of one storage, at most, and the root of
+	// none, so the block never grows, and the slices of it stay put.
+	children := make([]*Entry, 0, len(entries)-1)
+
+	// The storages whose children are still to add, as indexes of entries.
+	todo := []uint32{0}
+
+	// add appends the entries of the subtree at id, in order, and notes the
+	// storages among them.
+	var add func(id uint32) error
+	add = func(id uint32) error {
+		if id == noChild {
+			return nil
+		}
+		if int(id) >= len(entries) || seen[id] {
+			return fmt.Errorf("%w: directory tree is broken or cyclic", ErrCorrupt)
+		}
+		seen[id] = true
+		if err := add(tree[id].left); err != nil {
+			return err
+		}
+		children = append(children, &entries[id])
+		if k := entries[id].Kind; k == KindStorage || k == KindRoot {
+			todo = append(todo, id)
+		}
+		return add(tree[id].right)
 	}
-	root.Size = flat[0].size
-	return root, nil
+
+	for len(todo) > 0 {
+		id := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		start := len(children)
+		if err := add(tree[id].child); err != nil {
+			return err
+		}
+		if start < len(children) {
+			entries[id].Children = children[start:len(children):len(children)]
+		}
+	}
+	return nil
 }
 
 func (r *Reader) sector(n uint32) ([]byte, error) {
-	if n > sectorMaxRegular {
-		return nil, fmt.Errorf("%w: sector number %#x is a reserved value", ErrCorrupt, n)
-	}
-
-	off := (int64(n) + 1) * int64(r.sectorSize)
-	if off+int64(r.sectorSize) > r.size {
-		return nil, fmt.Errorf("%w: sector %d is beyond the end of the file", ErrCorrupt, n)
-	}
-
 	buf := make([]byte, r.sectorSize)
-	if _, err := r.src.ReadAt(buf, off); err != nil {
-		return nil, fmt.Errorf("cfb: reading sector %d: %w", n, err)
+	if err := r.readAt(n, 0, buf); err != nil {
+		return nil, err
 	}
-
 	return buf, nil
 }
 
-func (r *Reader) readMetadataChain(start uint32) ([]byte, error) {
+// metadataChain returns the sectors of the chain from start, for a table
+// such as the directory or the mini FAT.
+func (r *Reader) metadataChain(start uint32) ([]uint32, error) {
 	var chain []uint32
 	s := start
 	for n := 0; s != sectorEndOfChain; n++ {
@@ -434,61 +496,108 @@ func (r *Reader) readMetadataChain(start uint32) ([]byte, error) {
 		chain = append(chain, s)
 		s = r.fat[s]
 	}
-
-	out := make([]byte, len(chain)*r.sectorSize)
-	if err := r.readSectors(chain, out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return chain, nil
 }
 
-// readSectors reads the regular sectors of a chain into dst, which holds
-// them all, with one read for each run of consecutive sectors.
-func (r *Reader) readSectors(chain []uint32, dst []byte) error {
-	for i := 0; i < len(chain); {
+// tableBufSize bounds the buffer that readTable reads tables through.
+const tableBufSize = 32 << 10
+
+// tableBuf returns buf if it can hold size bytes, or tableBufSize if size
+// is larger, and a new buffer otherwise.
+func tableBuf(buf []byte, size int) []byte {
+	if want := min(tableBufSize, size); len(buf) < want {
+		return make([]byte, want)
+	}
+	return buf
+}
+
+// readTable reads the sectors listed, in order, a few at a time: fn gets
+// each part read and where it starts in the table they form. Each read is
+// of consecutive sectors, into buf, which holds at least one sector.
+func (r *Reader) readTable(sectors []uint32, buf []byte, fn func(off int, b []byte)) error {
+	most := len(buf) / r.sectorSize
+	for i := 0; i < len(sectors); {
 		run := 1
-		for i+run < len(chain) && chain[i+run] == chain[i]+uint32(run) {
+		for run < most && i+run < len(sectors) && sectors[i+run] == sectors[i]+uint32(run) {
 			run++
 		}
-		if err := r.readRun(chain[i], run, dst[i*r.sectorSize:(i+run)*r.sectorSize]); err != nil {
+		b := buf[:run*r.sectorSize]
+		if err := r.readAt(sectors[i], 0, b); err != nil {
 			return err
 		}
+		fn(i*r.sectorSize, b)
 		i += run
 	}
 	return nil
 }
 
-// readRun reads count consecutive sectors from sector first into dst, with
-// the checks of sector.
-func (r *Reader) readRun(first uint32, count int, dst []byte) error {
-	last := uint64(first) + uint64(count) - 1
+// readAt reads len(dst) bytes of the file into dst, starting within bytes
+// into sector first. Every sector it touches must be in the file.
+func (r *Reader) readAt(first uint32, within int, dst []byte) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	last := uint64(first) + uint64(divRoundUp(within+len(dst), r.sectorSize)) - 1
 	if last > sectorMaxRegular {
 		return fmt.Errorf("%w: sector number %#x is a reserved value", ErrCorrupt, last)
 	}
 
-	off := (int64(first) + 1) * int64(r.sectorSize)
 	if (int64(last)+2)*int64(r.sectorSize) > r.size {
 		return fmt.Errorf("%w: sector %d is beyond the end of the file", ErrCorrupt, last)
 	}
 
-	if _, err := r.src.ReadAt(dst, off); err != nil {
+	off := (int64(first)+1)*int64(r.sectorSize) + int64(within)
+	if err := readFull(r.src, dst, off); err != nil {
 		return fmt.Errorf("cfb: reading sector %d: %w", first, err)
 	}
 	return nil
 }
 
-// miniStream returns the mini stream, which it reads whole the first time.
-func (r *Reader) miniStream() ([]byte, error) {
-	r.miniOnce.Do(func() {
-		data := make([]byte, len(r.rootChain)*r.sectorSize)
-		if r.miniErr = r.readSectors(r.rootChain, data); r.miniErr == nil {
-			r.miniData = data
-		}
-	})
-	return r.miniData, r.miniErr
+// readFull reads len(p) bytes of src at off. A read of all of them may
+// come with io.EOF when it ends at the end of src, which io.ReaderAt
+// allows.
+func readFull(src io.ReaderAt, p []byte, off int64) error {
+	n, err := src.ReadAt(p, off)
+	switch {
+	case n == len(p) && (err == nil || err == io.EOF):
+		return nil
+	case err == nil: // a short read without an error breaks io.ReaderAt's contract
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
-func (r *Reader) sectorChain(start uint32, mini bool, limit int) ([]uint32, error) {
+// chain holds the sectors of a stream, in order. Streams are usually
+// stored in consecutive sectors, which only need the first one and their
+// number; the others are listed.
+type chain struct {
+	first uint32   // the first sector, when list is nil
+	n     int      // how many sectors there are
+	list  []uint32 // the sectors, unless they are consecutive
+}
+
+// at returns the i-th sector of the chain.
+func (c *chain) at(i int) uint32 {
+	if c.list == nil {
+		return c.first + uint32(i)
+	}
+	return c.list[i]
+}
+
+// run returns how many sectors of the chain, from the i-th and at most
+// limit, follow one another in the file.
+func (c *chain) run(i, limit int) int {
+	if c.list == nil {
+		return min(limit, c.n-i)
+	}
+	n := 1
+	for n < limit && i+n < len(c.list) && c.list[i+n] == c.list[i]+uint32(n) {
+		n++
+	}
+	return n
+}
+
+func (r *Reader) sectorChain(start uint32, mini bool, limit int) (chain, error) {
 	fat := r.fat
 	if mini {
 		fat = r.miniFat
@@ -501,16 +610,27 @@ func (r *Reader) sectorChain(start uint32, mini bool, limit int) ([]uint32, erro
 		maxLen = min(maxLen, int(r.size/int64(r.sectorSize)))
 	}
 
-	var out []uint32
-	s := start
-	for n := 0; s != sectorEndOfChain && len(out) < limit; n++ {
-		if int(s) >= len(fat) || n > maxLen {
-			return nil, fmt.Errorf("%w: sector chain is broken or cyclic", ErrCorrupt)
+	c := chain{first: start}
+	for s := start; s != sectorEndOfChain && c.n < limit; c.n++ {
+		if int(s) >= len(fat) || c.n > maxLen {
+			return chain{}, fmt.Errorf("%w: sector chain is broken or cyclic", ErrCorrupt)
 		}
-		out = append(out, s)
+		if c.list == nil && s != start+uint32(c.n) {
+			// From the first gap on, the sectors are listed. The list
+			// cannot outgrow either bound, so sizing it up front saves the
+			// copies of growing it, without trusting a size read from the
+			// file.
+			c.list = make([]uint32, c.n, min(limit, maxLen+1))
+			for i := range c.list {
+				c.list[i] = start + uint32(i)
+			}
+		}
+		if c.list != nil {
+			c.list = append(c.list, s)
+		}
 		s = fat[s]
 	}
-	return out, nil
+	return c, nil
 }
 
 // Stream reads the content of a stream entry. It implements [io.Reader],
@@ -520,15 +640,34 @@ func (r *Reader) sectorChain(start uint32, mini bool, limit int) ([]uint32, erro
 type Stream struct {
 	r     *Reader
 	mini  bool
-	chain []uint32
+	chain chain
 	size  int64
 	pos   int64
 
-	// secBuf caches the most recently read regular sector, so sequential
-	// reads within the same sector don't re-read it
-	secBuf   []byte
-	secID    uint32
-	secValid bool
+	// bufs is allocated on the first read that needs it. Streams in the
+	// mini stream never do: the Reader's window serves them.
+	bufs *streamBufs
+}
+
+// streamBufs holds the buffers of a Stream in regular sectors, kept for its
+// next reads.
+type streamBufs struct {
+	// sec holds the sector of the file that the last small read came from,
+	// so a run of small reads costs one read of the file per sector. span
+	// is the part of sec that holds the stream from offset spanOff.
+	sec     []byte
+	span    []byte
+	spanOff int64
+
+	gather *gatherBufs // allocated on the first gathered read
+}
+
+// buffers returns the stream's buffers, allocating them on first use.
+func (s *Stream) buffers() *streamBufs {
+	if s.bufs == nil {
+		s.bufs = &streamBufs{}
+	}
+	return s.bufs
 }
 
 func (s *Stream) Size() int64 {
@@ -546,68 +685,282 @@ func (s *Stream) ReadAt(p []byte, off int64) (int, error) {
 	}
 
 	want := len(p)
-	if off+int64(want) > s.size {
+	if int64(want) > s.size-off {
 		p = p[:s.size-off]
 	}
 
-	unit := int64(s.r.sectorSize)
-	if s.mini {
-		unit = miniSectSize
-	}
+	// In a regular stream, a read of a sector or more, or of the rest of
+	// the stream, goes straight into p; smaller ones go through a sector
+	// buffer. A small stream is always read through the Reader's mini
+	// stream window.
+	direct := want >= s.r.sectorSize || int64(len(p)) == s.size-off
 
 	n := 0
 	for n < len(p) {
-		cur := off + int64(n)
-		idx := int(cur / unit)
-		if idx >= len(s.chain) {
-			return n, io.ErrUnexpectedEOF
-		}
-		within := int(cur % unit)
-		if !s.mini && within == 0 && len(p)-n >= int(unit) {
-			// Whole sectors: each run of consecutive ones is read at once,
-			// straight into p.
-			run, most := 1, (len(p)-n)/int(unit)
-			for run < most && idx+run < len(s.chain) && s.chain[idx+run] == s.chain[idx]+uint32(run) {
-				run++
-			}
-			if err := s.r.readRun(s.chain[idx], run, p[n:n+run*int(unit)]); err != nil {
-				return n, err
-			}
-			n += run * int(unit)
-			continue
-		}
-		toRead := int(unit) - within
-		if rem := len(p) - n; toRead > rem {
-			toRead = rem
-		}
-
-		var src []byte
+		var k int
 		var err error
 		if s.mini {
-			src, err = s.miniSectorBytes(s.chain[idx], within)
+			k, err = s.readMini(p[n:], off+int64(n))
 		} else {
-			src, err = s.regularSectorBytes(s.chain[idx], within)
+			k, err = s.readRegular(p[n:], off+int64(n), direct)
 		}
+		n += k
 		if err != nil {
 			return n, err
 		}
-
-		if toRead > len(src) {
-			toRead = len(src)
-		}
-		if toRead == 0 {
-			break
-		}
-		copy(p[n:n+toRead], src[:toRead])
-		n += toRead
 	}
 	if n < want {
-		if n < len(p) {
-			return n, io.ErrUnexpectedEOF
-		}
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+// readRegular reads the start of p from offset off of a stream stored in
+// regular sectors: as many bytes as follow one another in the file.
+func (s *Stream) readRegular(p []byte, off int64, direct bool) (int, error) {
+	if b := s.bufs; b != nil {
+		if rel := off - b.spanOff; rel >= 0 && rel < int64(len(b.span)) {
+			return copy(p, b.span[rel:]), nil
+		}
+	}
+
+	ss := s.r.sectorSize
+	i := int(off / int64(ss))
+	if i >= s.chain.n {
+		return 0, io.ErrUnexpectedEOF
+	}
+	within := int(off % int64(ss))
+	if direct {
+		run := s.chain.run(i, divRoundUp(within+len(p), ss))
+		k := min(len(p), run*ss-within)
+		if within == 0 && k < len(p) && len(p) >= 2*ss {
+			// Whole sectors, not all consecutive.
+			k = min(len(p)/ss, s.chain.n-i)
+			if err := s.readScattered(i, k, p[:k*ss]); err != nil {
+				return 0, err
+			}
+			return k * ss, nil
+		}
+		if err := s.r.readAt(s.chain.at(i), within, p[:k]); err != nil {
+			return 0, err
+		}
+		return k, nil
+	}
+
+	b := s.buffers()
+	if b.sec == nil {
+		b.sec = make([]byte, ss)
+	}
+	// A failed read leaves the buffer partly overwritten.
+	b.span = nil
+	if err := s.r.readAt(s.chain.at(i), 0, b.sec); err != nil {
+		return 0, err
+	}
+	start := off - int64(within)
+	b.span, b.spanOff = b.sec[:min(int64(ss), s.size-start)], start
+	return copy(p, b.span[within:]), nil
+}
+
+// Sectors that are not consecutive in the file cost a read each, unless
+// several of them lie close together: then the part of the file holding
+// them is read at once, and each copied into place.
+const (
+	gatherBlock   = 64 << 10 // the part of the file sectors are sorted by
+	gatherRun     = 8 << 10  // runs this long are read straight into place
+	gatherDensity = 4        // the most read per byte wanted
+)
+
+// gatherBufs holds what readScattered needs, kept for the stream's next
+// reads.
+type gatherBufs struct {
+	buf    []byte   // a block of the file, and the end of a run past it
+	counts []uint32 // runs per block, then where each block's runs end in order
+	order  []uint32 // the runs, sorted by block
+}
+
+// readScattered reads count sectors of the stream, from the i-th, into
+// dst. Runs of gatherRun bytes or more are read straight into place. The
+// shorter ones are sorted by the block of the file they start in, and
+// readBlock reads those of each block.
+func (s *Stream) readScattered(i, count int, dst []byte) error {
+	ss := s.r.sectorSize
+	per := uint32(gatherBlock / ss)
+
+	runs, lo, hi := 0, uint32(math.MaxUint32), uint32(0)
+	for k := 0; k < count; {
+		sec, run := s.chain.at(i+k), s.chain.run(i+k, count-k)
+		if run*ss >= gatherRun {
+			if err := s.r.readAt(sec, 0, dst[k*ss:(k+run)*ss]); err != nil {
+				return err
+			}
+		} else {
+			runs++
+			lo, hi = min(lo, sec), max(hi, sec)
+		}
+		k += run
+	}
+
+	// A counting sort, which takes a counter per block: worth it only when
+	// the runs are not too spread out for blocks to hold several.
+	base := lo / per
+	blocks := int(hi/per-base) + 1
+	if runs < 2 || blocks > runs {
+		for k := 0; k < count; {
+			sec, run := s.chain.at(i+k), s.chain.run(i+k, count-k)
+			if run*ss < gatherRun {
+				if err := s.r.readAt(sec, 0, dst[k*ss:(k+run)*ss]); err != nil {
+					return err
+				}
+			}
+			k += run
+		}
+		return nil
+	}
+
+	b := s.buffers()
+	if b.gather == nil {
+		b.gather = &gatherBufs{buf: make([]byte, gatherBlock+gatherRun)}
+	}
+	g := b.gather
+	g.counts = slices.Grow(g.counts[:0], blocks+1)[:blocks+1]
+	clear(g.counts)
+	g.order = slices.Grow(g.order[:0], runs)[:runs]
+	for pass := range 2 {
+		for k := 0; k < count; {
+			sec, run := s.chain.at(i+k), s.chain.run(i+k, count-k)
+			if run*ss < gatherRun {
+				b := sec/per - base
+				if pass == 0 {
+					g.counts[b+1]++
+				} else {
+					g.order[g.counts[b]] = uint32(k)
+					g.counts[b]++
+				}
+			}
+			k += run
+		}
+		if pass == 0 {
+			for b := range blocks {
+				g.counts[b+1] += g.counts[b]
+			}
+		}
+	}
+
+	start := uint32(0)
+	for _, end := range g.counts[:blocks] {
+		if err := s.readBlock(i, count, g.order[start:end], dst); err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
+}
+
+// readBlock reads the runs of sectors that start at the offsets ks from
+// the i-th of the stream, all in the same block of the file, into dst. It
+// reads the part of the file they span at once when it is at most
+// gatherDensity times their size, and each run on its own otherwise.
+func (s *Stream) readBlock(i, count int, ks []uint32, dst []byte) error {
+	ss := s.r.sectorSize
+	lo, hi, size := uint32(math.MaxUint32), uint32(0), 0
+	for _, k := range ks {
+		sec, run := s.chain.at(i+int(k)), s.chain.run(i+int(k), count-int(k))
+		lo, hi, size = min(lo, sec), max(hi, sec+uint32(run)-1), size+run
+	}
+
+	span := int(hi-lo) + 1
+	if len(ks) == 1 || span > gatherDensity*size {
+		for _, k := range ks {
+			k := int(k)
+			sec, run := s.chain.at(i+k), s.chain.run(i+k, count-k)
+			if err := s.r.readAt(sec, 0, dst[k*ss:(k+run)*ss]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	buf := s.bufs.gather.buf[:span*ss]
+	if err := s.r.readAt(lo, 0, buf); err != nil {
+		return err
+	}
+	for _, k := range ks {
+		k := int(k)
+		sec, run := s.chain.at(i+k), s.chain.run(i+k, count-k)
+		copy(dst[k*ss:(k+run)*ss], buf[int(sec-lo)*ss:])
+	}
+	return nil
+}
+
+// readMini reads the start of p from offset off of a stream stored in mini
+// sectors: as many bytes as follow one another in the mini stream, up to
+// the end of the window that holds them.
+func (s *Stream) readMini(p []byte, off int64) (int, error) {
+	i := int(off / miniSectSize)
+	if i >= s.chain.n {
+		return 0, io.ErrUnexpectedEOF
+	}
+	within := int(off % miniSectSize)
+	run := s.chain.run(i, divRoundUp(within+len(p), miniSectSize))
+	k := min(len(p), run*miniSectSize-within)
+	return s.r.readMini(p[:k], s.chain.at(i), within)
+}
+
+// miniWindowSize bounds the part of the mini stream that a Reader holds in
+// memory. It is a multiple of both sector sizes.
+const miniWindowSize = 32 << 10
+
+// miniWindow holds part of the mini stream, for all of a Reader's streams:
+// small streams lie next to one another there, so reading them in turn
+// costs one read of the file per window rather than one per stream.
+type miniWindow struct {
+	mu  sync.Mutex
+	buf []byte // allocated on first use
+	off int64  // where buf starts in the mini stream
+	n   int    // how much of buf holds the mini stream
+}
+
+// readMini reads the start of p from the mini stream, within bytes into
+// mini sector sec, up to the end of the window that holds them.
+func (r *Reader) readMini(p []byte, sec uint32, within int) (int, error) {
+	pos := int64(sec)*miniSectSize + int64(within)
+	end := int64(r.rootChain.n) * int64(r.sectorSize)
+	if pos >= end {
+		return 0, fmt.Errorf("%w: mini sector %d is beyond the mini stream container", ErrCorrupt, sec)
+	}
+
+	w := &r.window
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if pos < w.off || pos >= w.off+int64(w.n) {
+		if w.buf == nil {
+			w.buf = make([]byte, min(miniWindowSize, end))
+		}
+		if err := r.fillWindow(pos-pos%miniWindowSize, end); err != nil {
+			return 0, err
+		}
+	}
+	return copy(p, w.buf[pos-w.off:w.n]), nil
+}
+
+// fillWindow reads the mini stream from offset from, which is a multiple
+// of miniWindowSize, into the window: up to its size or to end, where the
+// mini stream ends.
+func (r *Reader) fillWindow(from, end int64) error {
+	w := &r.window
+	w.n = 0 // A failed read leaves the buffer partly overwritten.
+	n := int(min(int64(len(w.buf)), end-from))
+	ss := r.sectorSize
+	for done := 0; done < n; {
+		i := int((from + int64(done)) / int64(ss))
+		k := min(n-done, r.rootChain.run(i, divRoundUp(n-done, ss))*ss)
+		if err := r.readAt(r.rootChain.at(i), 0, w.buf[done:done+k]); err != nil {
+			return err
+		}
+		done += k
+	}
+	w.off, w.n = from, n
+	return nil
 }
 
 // Read implements io.Reader, advancing the stream's cursor.
@@ -638,30 +991,4 @@ func (s *Stream) Seek(offset int64, whence int) (int64, error) {
 	}
 	s.pos = pos
 	return pos, nil
-}
-
-func (s *Stream) regularSectorBytes(id uint32, from int) ([]byte, error) {
-	if s.secValid && s.secID == id {
-		return s.secBuf[from:], nil
-	}
-	buf, err := s.r.sector(id)
-	if err != nil {
-		return nil, err
-	}
-	s.secBuf, s.secID, s.secValid = buf, id, true
-	return buf[from:], nil
-}
-
-func (s *Stream) miniSectorBytes(miniID uint32, within int) ([]byte, error) {
-	byteOff := int64(miniID)*miniSectSize + int64(within)
-	mainIdx := int(byteOff / int64(s.r.sectorSize))
-	if mainIdx >= len(s.r.rootChain) {
-		return nil, fmt.Errorf("%w: mini sector %d is beyond the mini stream container", ErrCorrupt, miniID)
-	}
-	mini, err := s.r.miniStream()
-	if err != nil {
-		return nil, err
-	}
-	end := (byteOff/miniSectSize + 1) * miniSectSize
-	return mini[byteOff:end], nil
 }

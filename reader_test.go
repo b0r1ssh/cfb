@@ -8,12 +8,15 @@ import (
 	"io/fs"
 	"math/rand"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode/utf16"
 )
 
-func minimalValidFile(t *testing.T) []byte {
+func minimalValidFile(t testing.TB) []byte {
 	t.Helper()
 
 	var buf bytes.Buffer
@@ -303,6 +306,99 @@ func treeForNavigation(t *testing.T) *Reader {
 	return writeAndOpen(t, root)
 }
 
+// Appending to the children of a storage, which share a block with those
+// of the others, leaves theirs alone.
+func TestChildrenAreSeparate(t *testing.T) {
+	t.Parallel()
+
+	r := treeForNavigation(t)
+	a, b := r.Root.Find("A"), r.Root.Find("A").Find("B")
+	before := slices.Clone(b.Children)
+	for _, e := range []*Entry{r.Root, a, b} {
+		if cap(e.Children) != len(e.Children) {
+			t.Fatalf("%s: %d children, room for %d", e.Name, len(e.Children), cap(e.Children))
+		}
+	}
+	r.Root.Children = append(r.Root.Children, &Entry{Name: "New"})
+	a.Children = append(a.Children, &Entry{Name: "New"})
+	if !slices.Equal(b.Children, before) {
+		t.Fatal("appending to other storages changed the children of B")
+	}
+	if r.Root.Find("Z") == nil || a.Find("Top") == nil {
+		t.Fatal("appending lost children")
+	}
+}
+
+// Names decode from UTF-16 as utf16.Decode does them, and take no more
+// bytes than utf8Bound says.
+func TestWriteUTF16(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewSource(1))
+	pick := []uint16{0, 'A', 0x7F, 0x80, 0xE9, 0x7FF, 0x800, 0xD7FF, 0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0xE000, 0xFFFD, 0xFFFF}
+	for range 5000 {
+		units := make([]uint16, rng.Intn(33))
+		for i := range units {
+			units[i] = pick[rng.Intn(len(pick))]
+		}
+		var b strings.Builder
+		writeUTF16(&b, units)
+		if want := string(utf16.Decode(units)); b.String() != want {
+			t.Fatalf("%04X: %q, want %q", units, b.String(), want)
+		}
+		if n := utf8Bound(units); n < b.Len() {
+			t.Fatalf("%04X: bound %d for %d bytes", units, n, b.Len())
+		}
+	}
+}
+
+func TestNonASCIINamesRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	names := []string{"Données", "Ω", "日本語のストリーム", "\x05SummaryInformation", "emoji 😀 pair"}
+	root := NewRoot()
+	for _, name := range names {
+		if err := root.AddStream(name, []byte(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := writeAndOpen(t, root)
+	for _, name := range names {
+		e := r.Root.Find(name)
+		if e == nil || e.Name != name {
+			t.Fatalf("%q not found", name)
+		}
+		if got, err := e.Bytes(); err != nil || string(got) != name {
+			t.Fatalf("%q: %q, %v", name, got, err)
+		}
+	}
+}
+
+// Opening a file takes a number of allocations that does not grow with
+// its entries: they share one block, as do their names and the children of
+// storages. Not parallel, as other tests would add to the count.
+func TestOpenAllocations(t *testing.T) {
+	root := NewRoot()
+	for i := range 1000 {
+		if err := root.AddStream(fmt.Sprintf("S%04d", i), payload(100, int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var b bytes.Buffer
+	if _, err := root.WriteTo(&b); err != nil {
+		t.Fatal(err)
+	}
+	raw := b.Bytes()
+	allocs := testing.AllocsPerRun(10, func() {
+		if _, err := Open(bytes.NewReader(raw), int64(len(raw))); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 40 {
+		t.Errorf("%.0f allocations to open a file of 1,000 streams", allocs)
+	}
+}
+
 func TestEntryLookup(t *testing.T) {
 	t.Parallel()
 
@@ -375,11 +471,13 @@ func TestEntryWalk(t *testing.T) {
 
 // TestOpenVersion4 reads a hand-assembled 4096-byte-sector file, since the
 // writer only produces version 3.
-func TestOpenVersion4(t *testing.T) {
-	t.Parallel()
-
+// version4File returns a version 4 file, with 4096-byte sectors, holding
+// one stream named Data in regular sectors.
+func version4File(data []byte) []byte {
 	const sec = 4096
-	data := payload(5000, 11) // two sectors, the second one partly used
+	if len(data) < miniStreamCap || len(data) > 2*sec {
+		panic("version4File: the stream must take one or two regular sectors")
+	}
 
 	head := make([]byte, sec)
 	copy(head, magic[:])
@@ -404,14 +502,21 @@ func TestOpenVersion4(t *testing.T) {
 		{name: "Data", kind: KindStream, color: nodeColorBlack, left: noChild, right: noChild, child: noChild, start: 2, size: uint64(len(data))},
 	}, sec/direntSize)
 
-	file := bytes.Join([][]byte{head, fat, dir, data, make([]byte, 2*sec-len(data))}, nil)
+	return bytes.Join([][]byte{head, fat, dir, data, make([]byte, 2*sec-len(data))}, nil)
+}
+
+func TestOpenVersion4(t *testing.T) {
+	t.Parallel()
+
+	data := payload(5000, 11) // two sectors, the second one partly used
+	file := version4File(data)
 
 	r, err := Open(bytes.NewReader(file), int64(len(file)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Version() != 4 || r.SectorSize() != sec {
-		t.Fatalf("Version, SectorSize = %d, %d; want 4, %d", r.Version(), r.SectorSize(), sec)
+	if r.Version() != 4 || r.SectorSize() != 4096 {
+		t.Fatalf("Version, SectorSize = %d, %d; want 4, 4096", r.Version(), r.SectorSize())
 	}
 	got, err := r.Root.Find("Data").Bytes()
 	if err != nil {
@@ -482,7 +587,7 @@ func TestStreamSmallerThanMiniCutoffOutOfRangeMiniSector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.chain = append(s.chain, 1<<20)
+	s.chain = chain{n: 2, list: []uint32{s.chain.at(0), 1 << 20}}
 	s.size += miniSectSize
 	if _, err := io.ReadAll(s); err == nil {
 		t.Fatal("expected an error reading a mini sector beyond the mini stream container")
@@ -499,12 +604,14 @@ func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return c.r.ReadAt(p, off)
 }
 
-// Every way of reading a stream returns its content, whatever its size and
-// however the reads are split.
-func TestReadPaths(t *testing.T) {
-	t.Parallel()
+// readPathsFile returns a file holding streams of sizes around the mini
+// sector, sector and mini stream cutoff sizes, and their content by name.
+// Its mini stream is several times the size of a Reader's window on it.
+func readPathsFile(t *testing.T) ([]byte, map[string][]byte) {
+	t.Helper()
 
-	sizes := []int{0, 1, 63, 64, 65, 511, 512, 513, 4095, 4096, 4097, 20_000, 70_000}
+	sizes := append([]int{0, 1, 63, 64, 65, 511, 512, 513, 4095, 4096, 4097, 20_000, 70_000},
+		slices.Repeat([]int{3000}, 3*miniWindowSize/3000)...)
 	root := NewRoot()
 	want := map[string][]byte{}
 	for i, size := range sizes {
@@ -518,12 +625,13 @@ func TestReadPaths(t *testing.T) {
 	if _, err := root.WriteTo(&file); err != nil {
 		t.Fatal(err)
 	}
-	c := &countingReaderAt{r: bytes.NewReader(file.Bytes())}
-	r, err := Open(c, int64(file.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	opened := c.calls.Load()
+	return file.Bytes(), want
+}
+
+// checkReadPaths checks that every way of reading the streams of r returns
+// their content, whatever their size and however the reads are split.
+func checkReadPaths(t *testing.T, r *Reader, want map[string][]byte) {
+	t.Helper()
 
 	rng := rand.New(rand.NewSource(1))
 	for name, data := range want {
@@ -550,7 +658,7 @@ func TestReadPaths(t *testing.T) {
 		if !bytes.Equal(chunks, data) {
 			t.Fatalf("%s read in 7-byte chunks: %d bytes", name, len(chunks))
 		}
-		for range 20 {
+		for range 40 {
 			if len(data) == 0 {
 				break
 			}
@@ -561,17 +669,227 @@ func TestReadPaths(t *testing.T) {
 			}
 		}
 	}
+}
 
-	// Whole sectors in a row are read at once, and the mini stream once.
-	c.calls.Store(0)
-	if _, err := r.Root.Find("S12").Bytes(); err != nil { // 70,000 bytes, 137 sectors
+func TestReadPaths(t *testing.T) {
+	t.Parallel()
+
+	raw, want := readPathsFile(t)
+	c := &countingReaderAt{r: bytes.NewReader(raw)}
+	r, err := Open(c, int64(len(raw)))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if n := c.calls.Load(); n > 3 {
-		t.Errorf("%d reads for a stream in consecutive sectors", n)
+	if n := c.calls.Load(); n > 5 {
+		t.Errorf("%d reads to open a small file", n)
 	}
-	if opened > 5 {
-		t.Errorf("%d reads to open a small file", opened)
+	if len(r.window.buf) != miniWindowSize {
+		t.Errorf("the window on the mini stream has %d bytes of the buffer tables were read through", len(r.window.buf))
+	}
+
+	checkReadPaths(t, r, want)
+
+	// A stream in consecutive sectors, or consecutive mini sectors, is
+	// described without listing them, and read at once, if at all: the
+	// mini stream may already hold it.
+	if r.rootChain.list != nil {
+		t.Error("the mini stream's consecutive sectors are listed")
+	}
+	for _, name := range []string{
+		"S08", // 4,095 bytes, in 64 mini sectors
+		"S12", // 70,000 bytes, in 137 sectors
+	} {
+		s, err := r.Root.Find(name).Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.chain.list != nil {
+			t.Errorf("%s: its consecutive sectors are listed", name)
+		}
+		c.calls.Store(0)
+		if _, err := io.ReadFull(s, make([]byte, s.Size())); err != nil {
+			t.Fatal(err)
+		}
+		if n := c.calls.Load(); n > 1 {
+			t.Errorf("%s: %d reads for a stream in consecutive sectors", name, n)
+		}
+	}
+}
+
+// Reads work the same when no stream, nor the mini stream itself, is in
+// consecutive sectors.
+func TestReadPathsFragmented(t *testing.T) {
+	t.Parallel()
+
+	raw, want := readPathsFile(t)
+	raw = fragment(t, raw, 1)
+	r, err := Open(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.rootChain.list == nil {
+		t.Fatal("the mini stream is still in consecutive sectors")
+	}
+	for _, name := range []string{"S08", "S12"} {
+		if s, err := r.Root.Find(name).Open(); err != nil || s.chain.list == nil {
+			t.Fatalf("%s: still in consecutive sectors (%v)", name, err)
+		}
+	}
+
+	checkReadPaths(t, r, want)
+}
+
+// eofAtEnd is an io.ReaderAt that reports io.EOF with every read reaching
+// the end of its input, a complete one included, as io.ReaderAt allows.
+type eofAtEnd struct {
+	r    *bytes.Reader
+	eofs atomic.Int64
+}
+
+func (e *eofAtEnd) ReadAt(p []byte, off int64) (int, error) {
+	n, err := e.r.ReadAt(p, off)
+	if err == nil && off+int64(n) == e.r.Size() {
+		e.eofs.Add(1)
+		return n, io.EOF
+	}
+	return n, err
+}
+
+// A source that reports io.EOF along with a complete read of its end is
+// read like any other.
+func TestOpenSourceReportsEOFAtEnd(t *testing.T) {
+	t.Parallel()
+
+	raw, want := readPathsFile(t)
+	for name, file := range map[string][]byte{
+		"consecutive": raw,
+		"fragmented":  fragment(t, raw, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			src := &eofAtEnd{r: bytes.NewReader(file)}
+			r, err := Open(src, int64(len(file)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkReadPaths(t, r, want)
+			if src.eofs.Load() == 0 {
+				t.Fatal("no read reached the end of the file")
+			}
+		})
+	}
+}
+
+// Tables larger than the buffer Open reads them through, and in sectors
+// that do not follow one another, are read whole.
+func TestOpenLargeTables(t *testing.T) {
+	t.Parallel()
+
+	root := NewRoot()
+	want := map[string][]byte{
+		"Big": payload(5<<20, 1), // 40 KiB of FAT
+	}
+	for i := range 600 { // 75 KiB of directory, 37 KiB of mini FAT
+		want[fmt.Sprintf("S%03d", i)] = payload(1000, int64(i))
+	}
+	for name, data := range want {
+		if err := root.AddStream(name, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var file bytes.Buffer
+	if _, err := root.WriteTo(&file); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(want) * direntSize; n <= tableBufSize {
+		t.Fatalf("the directory, %d bytes, fits in the table buffer", n)
+	}
+
+	for _, raw := range [][]byte{file.Bytes(), fragment(t, file.Bytes(), 2)} {
+		r, err := Open(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.fat)*4 <= tableBufSize || len(r.miniFat)*4 <= tableBufSize {
+			t.Fatalf("FAT of %d and mini FAT of %d entries fit in the table buffer", len(r.fat), len(r.miniFat))
+		}
+		if len(r.Root.Children) != len(want) {
+			t.Fatalf("%d entries, want %d", len(r.Root.Children), len(want))
+		}
+		for name, data := range want {
+			if got, err := r.Root.Find(name).Bytes(); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("%s: %d bytes, %v", name, len(got), err)
+			}
+		}
+	}
+}
+
+// A stream is read whole whatever the runs of its sectors and wherever they
+// lie, and sectors close together in the file are read together.
+func TestReadScattered(t *testing.T) {
+	t.Parallel()
+
+	const sectors = 4096
+	file := make([]byte, (sectors+1)*sectorSize512) // a header, then the sectors
+	for sec := range sectors {
+		copy(file[(sec+1)*sectorSize512:], payload(sectorSize512, int64(sec)))
+	}
+	rng := rand.New(rand.NewSource(3))
+	shuffled := func(from, n int) []uint32 {
+		out := make([]uint32, n)
+		for i, j := range rng.Perm(n) {
+			out[i] = uint32(from + j)
+		}
+		return out
+	}
+	consecutive := func(from, n int) []uint32 {
+		out := make([]uint32, n)
+		for i := range out {
+			out[i] = uint32(from + i)
+		}
+		return out
+	}
+
+	interleaved := make([]uint32, 0, 1000)
+	for sec := 0; sec < 2000; sec += 2 {
+		interleaved = append(interleaved, uint32(sec))
+	}
+	var sparse []uint32
+	for sec := 7; sec < sectors; sec += 600 {
+		sparse = append(sparse, uint32(sec))
+	}
+	runs := make([]uint32, 0, sectors)
+	for i, from := range rng.Perm(sectors / 64) { // runs of 40 or 3 sectors
+		runs = append(runs, consecutive(from*64, []int{40, 3}[i%2])...)
+	}
+
+	for _, c := range []struct {
+		name     string
+		list     []uint32
+		maxReads int
+	}{
+		{"shuffled", shuffled(100, 1000), 9}, // 9 blocks
+		{"interleaved", interleaved, 16},     // 16 blocks, half wanted
+		{"two clusters", append(shuffled(0, 100), shuffled(3900, 196)...), 3},
+		{"runs", runs, 64},              // each run on its own
+		{"sparse", sparse, len(sparse)}, // one read each
+		{"one sector", []uint32{9}, 1},
+	} {
+		reads := &countingReaderAt{r: bytes.NewReader(file)}
+		r := &Reader{src: reads, size: int64(len(file)), sectorSize: sectorSize512}
+		s := &Stream{r: r, chain: chain{n: len(c.list), list: c.list}, size: int64(len(c.list)) * sectorSize512}
+		var want []byte
+		for _, sec := range c.list {
+			want = append(want, file[(sec+1)*sectorSize512:(sec+2)*sectorSize512]...)
+		}
+		got := make([]byte, len(want))
+		if n, err := s.ReadAt(got, 0); n != len(want) || err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: read %d bytes, %v", c.name, n, err)
+		}
+		if n := reads.calls.Load(); n > int64(c.maxReads) {
+			t.Errorf("%s: %d reads of the file, want at most %d", c.name, n, c.maxReads)
+		}
 	}
 }
 
