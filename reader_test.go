@@ -16,16 +16,6 @@ import (
 	"unicode/utf16"
 )
 
-func minimalValidFile(t testing.TB) []byte {
-	t.Helper()
-
-	var buf bytes.Buffer
-	if _, err := NewRoot().WriteTo(&buf); err != nil {
-		t.Fatalf("WriteTo: %v", err)
-	}
-	return buf.Bytes()
-}
-
 func TestOpenRejectsGarbage(t *testing.T) {
 	t.Parallel()
 
@@ -67,6 +57,8 @@ func TestOpenHeaderValidation(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
 			b := append([]byte(nil), base...)
 			c.patch(b)
 			if _, err := Open(bytes.NewReader(b), int64(len(b))); err == nil {
@@ -669,6 +661,70 @@ func checkReadPaths(t *testing.T, r *Reader, want map[string][]byte) {
 			}
 		}
 	}
+}
+
+func TestMiniStreamWindowFitsSmallFile(t *testing.T) {
+	t.Parallel()
+
+	raw := smallMiniStreamFile(t)
+	r, err := Open(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cap(r.window.buf); got != sectorSize512 {
+		t.Errorf("the window on a %d-byte mini stream has a %d-byte buffer, want %d", r.Root.Size, got, sectorSize512)
+	}
+	for i, size := range []int{100, 200} {
+		if got, err := r.Root.Find(fmt.Sprintf("S%d", i)).Bytes(); err != nil || !bytes.Equal(got, payload(size, int64(i))) {
+			t.Fatalf("S%d: %d bytes, %v", i, len(got), err)
+		}
+	}
+}
+
+func TestMiniStreamWindowDamagedRoot(t *testing.T) {
+	t.Parallel()
+
+	rootEntry := func(raw []byte) []byte {
+		dirStart := byteOrder.Uint32(raw[0x30:])
+		return raw[(int(dirStart)+1)*sectorSize512:][:direntSize]
+	}
+
+	t.Run("not a root", func(t *testing.T) {
+		t.Parallel()
+
+		raw := smallMiniStreamFile(t)
+		rootEntry(raw)[0x42] = byte(KindStorage)
+		if _, err := Open(bytes.NewReader(raw), int64(len(raw))); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Open: %v, want ErrCorrupt", err)
+		}
+	})
+
+	t.Run("directory beyond the file", func(t *testing.T) {
+		t.Parallel()
+
+		raw := smallMiniStreamFile(t)
+		byteOrder.PutUint32(raw[0x30:], uint32(len(raw)/sectorSize512))
+		if _, err := Open(bytes.NewReader(raw), int64(len(raw))); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Open: %v, want ErrCorrupt", err)
+		}
+	})
+
+	t.Run("no mini stream", func(t *testing.T) {
+		t.Parallel()
+
+		raw := smallMiniStreamFile(t)
+		byteOrder.PutUint32(rootEntry(raw)[0x74:], sectorEndOfChain)
+		r, err := Open(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.window.buf != nil {
+			t.Errorf("a window of %d bytes on a missing mini stream", len(r.window.buf))
+		}
+		if _, err := r.Root.Find("S0").Bytes(); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("S0 Bytes: %v, want ErrCorrupt", err)
+		}
+	})
 }
 
 func TestReadPaths(t *testing.T) {
