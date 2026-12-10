@@ -222,10 +222,9 @@ func Open(src io.ReaderAt, size int64) (*Reader, error) {
 
 	// The FAT, the directory and the mini FAT are read a few sectors at a
 	// time into buf, and decoded from there. Then buf becomes the window on
-	// the mini stream, which holds 16 bytes per byte of the mini FAT: the
-	// header's count of mini FAT sectors, if right, sizes buf for both.
-	miniStreamMax := int(min(16*miniFatCount*int64(r.sectorSize), tableBufSize, size))
-	buf := tableBuf(nil, max(len(fatLocators)*r.sectorSize, miniStreamMax))
+	// the mini stream, so it is sized for both at once.
+	miniStream := r.miniStreamHint(head, dirStart, miniFatCount)
+	buf := tableBuf(nil, max(len(fatLocators)*r.sectorSize, miniStream))
 	r.fat = make([]uint32, len(fatLocators)*r.sectorSize/4)
 	if err := r.readTable(fatLocators, buf, func(off int, b []byte) {
 		decodeU32s(r.fat[off/4:], b)
@@ -274,6 +273,36 @@ func Open(src io.ReaderAt, size int64) (*Reader, error) {
 	}
 	r.Root = root
 	return r, nil
+}
+
+// miniStreamHint returns how many bytes of the mini stream the window on it
+// will hold: the size the root entry records, in whole sectors, read into
+// head ahead of the directory. The mini FAT bounds it, at 16 bytes of mini
+// stream per byte of mini FAT, as do the window and the file; that bound
+// stands in for it when the root entry cannot be read. The bound alone
+// would size the window for a full last mini FAT sector, which in a small
+// file is many times its mini stream.
+func (r *Reader) miniStreamHint(head []byte, dirStart uint32, miniFatCount int64) int {
+	bound := int(min(16*miniFatCount*int64(r.sectorSize), tableBufSize, r.size))
+	if bound <= 0 {
+		return 0
+	}
+
+	root := head[:direntSize]
+	if err := r.readAt(dirStart, 0, root); err != nil || EntryKind(root[0x42]) != KindRoot {
+		return bound
+	}
+	if byteOrder.Uint32(root[0x74:]) == sectorEndOfChain {
+		return 0
+	}
+	size := byteOrder.Uint64(root[0x78:])
+	if r.version == 3 {
+		size &= 0xFFFFFFFF // high 32 bits are undefined pre-v4
+	}
+	if size >= uint64(bound) {
+		return bound
+	}
+	return min(divRoundUp(int(size), r.sectorSize)*r.sectorSize, bound)
 }
 
 func (r *Reader) collectFatLocators(head []byte, fatCount int, difatStart uint32, difatCount, maxSectors int) ([]uint32, error) {

@@ -2,6 +2,7 @@ package cfb
 
 import (
 	"bytes"
+	"fmt"
 	"math/rand"
 	"testing"
 )
@@ -145,4 +146,30 @@ func fragment(t testing.TB, raw []byte, seed int64) []byte {
 	store(r.fat, fatSectors)
 	store(r.miniFat, follow(r.fat, byteOrder.Uint32(out[0x3C:])))
 	return out
+}
+
+func minimalValidFile(t testing.TB) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	if _, err := NewRoot().WriteTo(&buf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func smallMiniStreamFile(t *testing.T) []byte {
+	t.Helper()
+
+	root := NewRoot()
+	for i, size := range []int{100, 200} {
+		if err := root.AddStream(fmt.Sprintf("S%d", i), payload(size, int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var file bytes.Buffer
+	if _, err := root.WriteTo(&file); err != nil {
+		t.Fatal(err)
+	}
+	return file.Bytes()
 }
