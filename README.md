@@ -21,8 +21,10 @@ contains.
   `io.ReaderAt` and `io.Seeker`, resolving sectors on demand instead of
   loading the whole stream up front — `Entry.Bytes` is a convenience
   wrapper around `io.ReadAll` for callers that just want everything.
-  Entries expose their CLSID, state bits and timestamps, and can be
-  navigated with `Entry.Lookup` (slash-separated paths) and `Entry.Walk`.
+  `Stream.FileOffset` says where a byte of a stream lies in the file, for
+  callers that patch it in place. Entries expose their CLSID, state bits
+  and timestamps, and can be navigated with `Entry.Lookup`
+  (slash-separated paths) and `Entry.Walk`.
   Failures wrap `ErrNotCompoundFile`, `ErrUnsupported` or `ErrCorrupt`, so
   callers can tell them apart with `errors.Is`.
 - **Writer**: in-memory tree builder (`Storage`/`AddStorage`/`AddStream`)

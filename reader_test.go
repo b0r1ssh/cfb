@@ -147,6 +147,152 @@ func TestSectorChainDetectsCycle(t *testing.T) {
 	}
 }
 
+// A sector chain that revisits a sector before the size of its stream runs
+// out loops: opening the stream reports it, rather than read the same
+// sectors again. What the chain links to past that size is not read.
+func TestSectorChainDetectsLoop(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []struct {
+		name string
+		size int
+		mini bool
+	}{
+		{"regular", 6400, false}, // 13 sectors
+		{"mini", 1000, true},     // 16 mini sectors
+	} {
+		unit := sectorSize512
+		if kind.mini {
+			unit = miniSectSize
+		}
+		last := uint32(divRoundUp(kind.size, unit) - 1)
+
+		for _, c := range []struct {
+			name  string
+			links [][2]uint32 // where entries of the table point, from the stream's first sector
+			loops bool
+		}{
+			{"to itself", [][2]uint32{{0, 0}}, true},
+			{"back into its consecutive start", [][2]uint32{{5, 2}}, true},
+			{"after a gap", [][2]uint32{{2, 6}, {8, 7}}, true},
+			{"past its size", [][2]uint32{{last, 0}}, false},
+		} {
+			t.Run(kind.name+"/"+c.name, func(t *testing.T) {
+				t.Parallel()
+
+				data := payload(kind.size, 4)
+				root := NewRoot()
+				if err := root.AddStream("Data", data); err != nil {
+					t.Fatal(err)
+				}
+				raw := serialize(t, root)
+				r, err := Open(bytes.NewReader(raw), int64(len(raw)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := r.Root.Find("Data").startSec
+				for _, l := range c.links {
+					byteOrder.PutUint32(tableEntry(t, raw, kind.mini, start+l[0]), start+l[1])
+				}
+
+				r, err = Open(bytes.NewReader(raw), int64(len(raw)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := r.Root.Find("Data").Bytes()
+				switch {
+				case c.loops && !errors.Is(err, ErrCorrupt):
+					t.Fatalf("Bytes: %d bytes, %v; want ErrCorrupt", len(got), err)
+				case !c.loops && (err != nil || !bytes.Equal(got, data)):
+					t.Fatalf("Bytes: %d bytes, %v", len(got), err)
+				}
+			})
+		}
+	}
+
+	// The mini stream itself is a chain of regular sectors, which Open
+	// follows.
+	t.Run("mini stream", func(t *testing.T) {
+		t.Parallel()
+
+		root := NewRoot()
+		for i := range 20 { // 20 KiB of mini stream, in 40 sectors
+			if err := root.AddStream(fmt.Sprintf("S%d", i), payload(1000, int64(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw := serialize(t, root)
+		dirStart := byteOrder.Uint32(raw[0x30:])
+		start := byteOrder.Uint32(raw[(int(dirStart)+1)*sectorSize512+0x74:])
+		byteOrder.PutUint32(tableEntry(t, raw, false, start+30), start+10)
+		if _, err := Open(bytes.NewReader(raw), int64(len(raw))); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Open: %v, want ErrCorrupt", err)
+		}
+	})
+}
+
+// Opening a stream in consecutive sectors allocates the Stream alone, and
+// checking a listed chain for loops allocates nothing when its sectors lie
+// close together. Not parallel, as other tests would add to the count.
+func TestEntryOpenAllocations(t *testing.T) {
+	raw, _ := readPathsFile(t)
+	for name, file := range map[string][]byte{
+		"consecutive": raw,
+		"fragmented":  fragment(t, raw, 1),
+	} {
+		r, err := Open(bytes.NewReader(file), int64(len(file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stream := range []string{
+			"S08", // 4,095 bytes, in 64 mini sectors
+			"S12", // 70,000 bytes, in 137 sectors
+		} {
+			e := r.Root.Find(stream)
+			want := 1.0 // the Stream
+			if name == "fragmented" {
+				want++ // the list of its sectors
+			}
+			allocs := testing.AllocsPerRun(10, func() {
+				if _, err := e.Open(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != want {
+				t.Errorf("%s %s: %.0f allocations to open it, want %.0f", name, stream, allocs, want)
+			}
+		}
+	}
+}
+
+func TestDistinct(t *testing.T) {
+	t.Parallel()
+
+	spread := make([]uint32, 0, 300)
+	for i := range 300 {
+		spread = append(spread, uint32(i*7)) // a range of over 2,000 sectors
+	}
+	for _, c := range []struct {
+		name string
+		list []uint32
+		want bool
+	}{
+		{"one", []uint32{9}, true},
+		{"same twice", []uint32{9, 9}, false},
+		{"close", []uint32{12, 3, 7, 4, 5}, true},
+		{"close, repeated", []uint32{12, 3, 7, 4, 7}, false},
+		{"more than the range holds", []uint32{3, 4, 5, 3, 4, 5}, false},
+		{"spread", spread, true},
+		{"spread, repeated", append(slices.Clone(spread), 7*150), false},
+		{"far apart", []uint32{0, 1 << 20, 64, 1<<20 - 1}, true},
+		{"far apart, repeated", []uint32{0, 1 << 20, 64, 1 << 20}, false},
+	} {
+		if got := distinct(c.list); got != c.want {
+			t.Errorf("%s: distinct = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestSectorRejectsReservedAndOutOfRangeNumbers(t *testing.T) {
 	t.Parallel()
 
@@ -1003,4 +1149,146 @@ func TestConcurrentReads(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// FileOffset says where each byte of a stream lies in the file, in regular
+// sectors or in the mini stream, consecutive or not, and a byte changed
+// there in place reads back changed.
+func TestStreamFileOffset(t *testing.T) {
+	t.Parallel()
+
+	raw, want := readPathsFile(t)
+	for name, file := range map[string][]byte{
+		"consecutive": raw,
+		"fragmented":  fragment(t, raw, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r, err := Open(bytes.NewReader(file), int64(len(file)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			patched := bytes.Clone(file)
+			changed := map[string][]byte{}
+			for stream, data := range want {
+				s, err := r.Root.Find(stream).Open()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for off := range data {
+					if pos, err := s.FileOffset(int64(off)); err != nil || file[pos] != data[off] {
+						t.Fatalf("%s FileOffset(%d) = %d, %v", stream, off, pos, err)
+					}
+				}
+				for _, off := range []int64{-1, int64(len(data))} {
+					if pos, err := s.FileOffset(off); err == nil {
+						t.Fatalf("%s FileOffset(%d) = %d, want an error for an offset outside %d bytes", stream, off, pos, len(data))
+					}
+				}
+
+				// Flip its first, middle and last bytes in place.
+				changed[stream] = bytes.Clone(data)
+				if len(data) == 0 {
+					continue
+				}
+				for _, off := range slices.Compact([]int{0, len(data) / 2, len(data) - 1}) {
+					pos, err := s.FileOffset(int64(off))
+					if err != nil {
+						t.Fatal(err)
+					}
+					patched[pos] ^= 0xFF
+					changed[stream][off] ^= 0xFF
+				}
+			}
+
+			r, err = Open(bytes.NewReader(patched), int64(len(patched)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for stream, data := range changed {
+				if got, err := r.Root.Find(stream).Bytes(); err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("%s after patching it in place: %d bytes, %v", stream, len(got), err)
+				}
+			}
+		})
+	}
+
+	t.Run("version 4", func(t *testing.T) {
+		t.Parallel()
+
+		data := payload(5000, 11)
+		file := version4File(data)
+		r, err := Open(bytes.NewReader(file), int64(len(file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := r.Root.Find("Data").Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for off := range data {
+			if pos, err := s.FileOffset(int64(off)); err != nil || file[pos] != data[off] {
+				t.Fatalf("FileOffset(%d) = %d, %v", off, pos, err)
+			}
+		}
+	})
+}
+
+// FileOffset wraps ErrCorrupt for a byte of a stream that the file does not
+// hold.
+func TestStreamFileOffsetDamaged(t *testing.T) {
+	t.Parallel()
+
+	root := NewRoot()
+	data := payload(10_000, 9) // in 20 sectors
+	if err := root.AddStream("Data", data); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.AddStream("Tiny", payload(10, 5)); err != nil {
+		t.Fatal(err)
+	}
+	raw := serialize(t, root)
+
+	// The directory records a size larger than the chain holds.
+	dir := bytes.Index(raw, []byte{'D', 0, 'a', 0, 't', 0, 'a', 0, 0, 0})
+	if dir < 0 {
+		t.Fatal("directory entry not found")
+	}
+	byteOrder.PutUint32(raw[dir+0x78:], 20_000)
+	r, err := Open(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(name string) *Stream {
+		s, err := r.Root.Find(name).Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	s := open("Data")
+	if _, err := s.FileOffset(int64(len(data)) - 1); err != nil {
+		t.Fatalf("FileOffset of the last byte the chain holds: %v", err)
+	}
+	if pos, err := s.FileOffset(15_000); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("FileOffset past the chain = %d, %v; want ErrCorrupt", pos, err)
+	}
+
+	s = open("Data")
+	s.chain = chain{n: 1, list: []uint32{uint32(r.size / sectorSize512)}}
+	if pos, err := s.FileOffset(0); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("FileOffset in a sector beyond the end of the file = %d, %v; want ErrCorrupt", pos, err)
+	}
+
+	s = open("Tiny")
+	s.chain = chain{n: 2, list: []uint32{s.chain.at(0), 1 << 20}}
+	s.size += miniSectSize
+	if _, err := s.FileOffset(5); err != nil {
+		t.Fatalf("FileOffset in the mini stream: %v", err)
+	}
+	if pos, err := s.FileOffset(miniSectSize); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("FileOffset in a mini sector beyond the mini stream = %d, %v; want ErrCorrupt", pos, err)
+	}
 }

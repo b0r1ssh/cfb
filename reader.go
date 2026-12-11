@@ -566,20 +566,29 @@ func (r *Reader) readAt(first uint32, within int, dst []byte) error {
 	if len(dst) == 0 {
 		return nil
 	}
-	last := uint64(first) + uint64(divRoundUp(within+len(dst), r.sectorSize)) - 1
-	if last > sectorMaxRegular {
-		return fmt.Errorf("%w: sector number %#x is a reserved value", ErrCorrupt, last)
+	off, err := r.fileOffset(first, within, len(dst))
+	if err != nil {
+		return err
 	}
-
-	if (int64(last)+2)*int64(r.sectorSize) > r.size {
-		return fmt.Errorf("%w: sector %d is beyond the end of the file", ErrCorrupt, last)
-	}
-
-	off := (int64(first)+1)*int64(r.sectorSize) + int64(within)
 	if err := readFull(r.src, dst, off); err != nil {
 		return fmt.Errorf("cfb: reading sector %d: %w", first, err)
 	}
 	return nil
+}
+
+// fileOffset returns where the file holds the byte within bytes into sector
+// first. Every sector the n bytes from there touch must be in the file.
+func (r *Reader) fileOffset(first uint32, within, n int) (int64, error) {
+	last := uint64(first) + uint64(divRoundUp(within+n, r.sectorSize)) - 1
+	if last > sectorMaxRegular {
+		return 0, fmt.Errorf("%w: sector number %#x is a reserved value", ErrCorrupt, last)
+	}
+
+	if (int64(last)+2)*int64(r.sectorSize) > r.size {
+		return 0, fmt.Errorf("%w: sector %d is beyond the end of the file", ErrCorrupt, last)
+	}
+
+	return (int64(first)+1)*int64(r.sectorSize) + int64(within), nil
 }
 
 // readFull reads len(p) bytes of src at off. A read of all of them may
@@ -659,7 +668,45 @@ func (r *Reader) sectorChain(start uint32, mini bool, limit int) (chain, error) 
 		}
 		s = fat[s]
 	}
+
+	// A chain that revisits a sector loops, repeating its sectors until the
+	// size of the stream runs out. Consecutive sectors cannot repeat, so
+	// only listed ones are checked. What the chain links to past the size of
+	// the stream is not read, and not checked either.
+	if c.list != nil && !distinct(c.list) {
+		return chain{}, fmt.Errorf("%w: sector chain loops", ErrCorrupt)
+	}
 	return c, nil
+}
+
+// distinct reports whether the sectors listed all differ. It takes a bit
+// per sector in the range they span: at most one per entry of the table
+// they come from, a 32nd of the table's own size, and none from the heap
+// for a range of up to 512 sectors.
+func distinct(list []uint32) bool {
+	lo, hi := list[0], list[0]
+	for _, s := range list[1:] {
+		lo, hi = min(lo, s), max(hi, s)
+	}
+	span := int(hi-lo) + 1
+	if span < len(list) {
+		return false // more sectors than the range holds
+	}
+
+	var small [8]uint64
+	seen := small[:]
+	if words := divRoundUp(span, 64); words > len(small) {
+		seen = make([]uint64, words)
+	}
+	for _, s := range list {
+		i := s - lo
+		bit := uint64(1) << (i % 64)
+		if seen[i/64]&bit != 0 {
+			return false
+		}
+		seen[i/64] |= bit
+	}
+	return true
 }
 
 // Stream reads the content of a stream entry. It implements [io.Reader],
@@ -701,6 +748,45 @@ func (s *Stream) buffers() *streamBufs {
 
 func (s *Stream) Size() int64 {
 	return s.size
+}
+
+// FileOffset returns where byte off of the stream lies in the file the
+// Reader reads, for callers that change it in place. The bytes of a stream
+// follow one another in the file only within one of its sectors: of the
+// file's sector size for a stream in regular sectors, of 64 bytes for one
+// in the mini stream. Map each byte, or each sector, on its own.
+//
+// It reports an error for an offset outside the stream, and wraps
+// [ErrCorrupt] when the file does not hold that byte, as when the stream's
+// sector chain is shorter than its size.
+//
+// What the Reader has read before the file changes may stay in its
+// buffers: open the file again to read the change.
+func (s *Stream) FileOffset(off int64) (int64, error) {
+	if off < 0 || off >= s.size {
+		return 0, fmt.Errorf("cfb: offset %d is outside the stream of %d bytes", off, s.size)
+	}
+
+	r := s.r
+	unit := int64(r.sectorSize)
+	if s.mini {
+		unit = miniSectSize
+	}
+	if off/unit >= int64(s.chain.n) {
+		return 0, fmt.Errorf("%w: offset %d is past the sector chain of the stream", ErrCorrupt, off)
+	}
+	sec, within := s.chain.at(int(off/unit)), int(off%unit)
+
+	// A mini sector lies in the mini stream, itself in regular sectors.
+	if s.mini {
+		pos := int64(sec)*miniSectSize + int64(within)
+		ss := int64(r.sectorSize)
+		if pos/ss >= int64(r.rootChain.n) {
+			return 0, fmt.Errorf("%w: mini sector %d is beyond the mini stream container", ErrCorrupt, sec)
+		}
+		sec, within = r.rootChain.at(int(pos/ss)), int(pos%ss)
+	}
+	return r.fileOffset(sec, within, 1)
 }
 
 // ReadAt implements io.ReaderAt.
