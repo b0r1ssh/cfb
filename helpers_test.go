@@ -39,6 +39,17 @@ func writeAndOpen(t *testing.T, root *Storage) *Reader {
 	return r
 }
 
+// serialize returns the file that WriteTo writes for root.
+func serialize(t testing.TB, root *Storage) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	if _, err := root.WriteTo(&buf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	return buf.Bytes()
+}
+
 // fragment returns a copy of the version 3 file raw in which every chain
 // is in random order: the sectors of each stream in regular sectors, of the
 // mini stream, of the directory and of the mini FAT, and the mini sectors
@@ -146,6 +157,34 @@ func fragment(t testing.TB, raw []byte, seed int64) []byte {
 	store(r.fat, fatSectors)
 	store(r.miniFat, follow(r.fat, byteOrder.Uint32(out[0x3C:])))
 	return out
+}
+
+// tableEntry returns the 4 bytes of the version 3 file raw that hold entry
+// i of its FAT, or of its mini FAT when mini is set. The FAT sector holding
+// it must be one of those the header lists.
+func tableEntry(t *testing.T, raw []byte, mini bool, i uint32) []byte {
+	t.Helper()
+
+	r, err := Open(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const per = sectorSize512 / 4
+	var sec uint32
+	if mini {
+		c, err := r.metadataChain(byteOrder.Uint32(raw[0x3C:]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sec = c[i/per]
+	} else {
+		if i/per >= headerFatSlots {
+			t.Fatalf("tableEntry: FAT entry %d is past the sectors the header lists", i)
+		}
+		sec = byteOrder.Uint32(raw[0x4C+4*(i/per):])
+	}
+	off := (int(sec)+1)*sectorSize512 + int(i%per)*4
+	return raw[off : off+4]
 }
 
 func minimalValidFile(t testing.TB) []byte {
